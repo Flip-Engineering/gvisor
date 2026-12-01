@@ -113,10 +113,32 @@ def paused_lanes(path):
     return manifest["lanes"]
 
 
+def confirm_container_stopped(container):
+    reported = False
+    while True:
+        try:
+            state = query(
+                *DOCKER, "ps", "--all", "--no-trunc", "--filter", f"id={container}",
+                "--format", "{{.State}}",
+            ).strip()
+            if state in ("", "exited"):
+                return
+            if state == "created":
+                query(*DOCKER, "container", "rm", container)
+                return
+        except (OSError, subprocess.CalledProcessError):
+            pass
+        if not reported:
+            print(f"STOP: Waiting for Docker to confirm {container} has stopped. "
+                  "Retaining the GPU lock.", flush=True)
+            reported = True
+        time.sleep(5)
+
+
 def run_case(args, uuid, runtime, *command):
     paused_lanes(args.lanes)
-    docker_args = [
-        *DOCKER, "run", "--rm", "--pull=never", "--runtime", runtime,
+    container = query(
+        *DOCKER, "create", "--rm", "--pull=never", "--runtime", runtime,
         "--gpus", f"device={uuid}", "--network=none",
         "--env", "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
         "--mount", f"type=bind,src={SOURCE},dst=/qualification,readonly",
@@ -124,27 +146,35 @@ def run_case(args, uuid, runtime, *command):
         "--mount", f"type=bind,src={args.blender},dst=/opt/blender,readonly",
         "--tmpfs", "/scratch", "--env", "TMPDIR=/scratch",
         "--entrypoint", command[0], args.image, *command[1:],
-    ]
-    deadline = time.monotonic() + 300
-    with subprocess.Popen(docker_args, stdout=subprocess.PIPE, text=True, pass_fds=(200,)) as job:
-        while True:
-            try:
-                output, _ = job.communicate(timeout=30)
-                break
-            except subprocess.TimeoutExpired:
+    ).strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", container):
+        raise UnsafeGPUState("Docker did not return a container ID")
+    docker_args = (*DOCKER, "start", "--attach", container)
+    try:
+        paused_lanes(args.lanes)
+        deadline = time.monotonic() + 300
+        with subprocess.Popen(docker_args, stdout=subprocess.PIPE, text=True, pass_fds=(200,)) as job:
+            while True:
                 try:
-                    driver_check()
-                    paused_lanes(args.lanes)
-                    if time.monotonic() >= deadline:
-                        raise UnsafeGPUState(f"{command[0]} is still running after five minutes")
-                except (OSError, ValueError, subprocess.SubprocessError) as error:
-                    print(f"STOP: {error}. Retaining the GPU lock until Docker exits.", flush=True)
-                    output, _ = job.communicate()
-                    print(output, end="", flush=True)
-                    raise UnsafeGPUState("Qualification stopped during the Docker command") from error
-        if job.returncode:
-            raise subprocess.CalledProcessError(job.returncode, docker_args, output=output)
-        return output
+                    output, _ = job.communicate(timeout=30)
+                    break
+                except subprocess.TimeoutExpired:
+                    try:
+                        driver_check()
+                        paused_lanes(args.lanes)
+                        if time.monotonic() >= deadline:
+                            raise UnsafeGPUState(f"{command[0]} is still running after five minutes")
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        print(f"STOP: {error}. Retaining the GPU lock until the container stops.",
+                              flush=True)
+                        output, _ = job.communicate()
+                        print(output, end="", flush=True)
+                        raise UnsafeGPUState("Qualification stopped during the Docker command") from error
+            if job.returncode:
+                raise subprocess.CalledProcessError(job.returncode, docker_args, output=output)
+            return output
+    finally:
+        confirm_container_stopped(container)
 
 
 def qualify_card(args, index, uuid):

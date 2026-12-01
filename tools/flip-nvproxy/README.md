@@ -86,8 +86,10 @@ Use the host account authorized to use Docker, read this boot's kernel journal
 with `sudo -n journalctl`, and take the render farm's
 `/usr/local/bin/hc-gpu-lock` locks. Review the current WORKER-LANES.json.
 Some render farm launchers use the farm's admission controls, so keep
-admission paused until qualification ends and let existing jobs drain before
-starting. Keep ad hoc render launches out of this maintenance window.
+admission paused until qualification ends. Before starting, confirm the
+selected cards have no live render admissions, including jobs admitted
+before the pause that have yet to start. Keep ad hoc render launches out of
+this maintenance window.
 
 ```sh
 farm=/mnt/nvme4tb/automated-content-pipeline-homelab-20261002
