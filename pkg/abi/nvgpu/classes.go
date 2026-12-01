@@ -93,10 +93,15 @@ const (
 	NVB8D1_VIDEO_NVJPG               = 0x0000b8d1
 	NVB8FA_VIDEO_OFA                 = 0x0000b8fa
 	VOLTA_USERMODE_A                 = 0x0000c361
+	VOLTA_CHANNEL_GPFIFO_A           = 0x0000c36f
+	VOLTA_A                          = 0x0000c397
+	VOLTA_DMA_COPY_A                 = 0x0000c3b5
+	VOLTA_COMPUTE_A                  = 0x0000c3c0
 	TURING_USERMODE_A                = 0x0000c461
 	TURING_CHANNEL_GPFIFO_A          = 0x0000c46f
 	NVC4B0_VIDEO_DECODER             = 0x0000c4b0
 	NVC4B7_VIDEO_ENCODER             = 0x0000c4b7
+	VOLTA_COMPUTE_B                  = 0x0000c4c0
 	NVC4D1_VIDEO_NVJPG               = 0x0000c4d1
 	AMPERE_CHANNEL_GPFIFO_A          = 0x0000c56f
 	TURING_A                         = 0x0000c597

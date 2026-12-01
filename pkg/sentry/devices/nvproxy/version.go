@@ -1364,7 +1364,27 @@ func Init() {
 			}
 			return abi
 		})
-		_ = addDriverABI(580, 196, 11, "ffc99e852d31cc0d01d246a35374c8ff18035b4adb328ead4cd06ef878dac57e", "3849a8b4cb73a2f27f8e318beb3f839bd0a5a5b56ac92f3dcb29329a0bc6cc04", v580_196_07)
+		_ = addDriverABI(580, 196, 11, "ffc99e852d31cc0d01d246a35374c8ff18035b4adb328ead4cd06ef878dac57e", "3849a8b4cb73a2f27f8e318beb3f839bd0a5a5b56ac92f3dcb29329a0bc6cc04", func() *driverABI {
+			abi := v580_196_07()
+			// The proprietary driver uses these classes on Volta GPUs.
+			abi.allocationClass[nvgpu.VOLTA_USERMODE_A] = allocHandler(rmAllocNoParams, compUtil|nvconf.CapGraphics|nvconf.CapVideo)
+			abi.allocationClass[nvgpu.VOLTA_CHANNEL_GPFIFO_A] = allocHandler(rmAllocChannelV570, compUtil)
+			abi.allocationClass[nvgpu.VOLTA_DMA_COPY_A] = allocHandler(rmAllocSimple[nvgpu.NVB0B5_ALLOCATION_PARAMETERS], compUtil)
+			abi.allocationClass[nvgpu.VOLTA_COMPUTE_A] = allocHandler(rmAllocSimple[nvgpu.NV_GR_ALLOCATION_PARAMETERS], compUtil)
+			abi.allocationClass[nvgpu.VOLTA_COMPUTE_B] = allocHandler(rmAllocSimple[nvgpu.NV_GR_ALLOCATION_PARAMETERS], compUtil)
+			abi.allocationClass[nvgpu.VOLTA_A] = allocHandler(rmAllocSimple[nvgpu.NV_GR_ALLOCATION_PARAMETERS], nvconf.CapGraphics)
+			prevGetInfo := abi.getInfo
+			abi.getInfo = func() *DriverABIInfo {
+				info := prevGetInfo()
+				info.AllocationInfos[nvgpu.VOLTA_CHANNEL_GPFIFO_A] = ioctlInfoWithStructName("VOLTA_CHANNEL_GPFIFO_A", nvgpu.NV_CHANNEL_ALLOC_PARAMS_V570{}, "NV_CHANNEL_ALLOC_PARAMS")
+				info.AllocationInfos[nvgpu.VOLTA_DMA_COPY_A] = ioctlInfo("VOLTA_DMA_COPY_A", nvgpu.NVB0B5_ALLOCATION_PARAMETERS{})
+				info.AllocationInfos[nvgpu.VOLTA_COMPUTE_A] = ioctlInfo("VOLTA_COMPUTE_A", nvgpu.NV_GR_ALLOCATION_PARAMETERS{})
+				info.AllocationInfos[nvgpu.VOLTA_COMPUTE_B] = ioctlInfo("VOLTA_COMPUTE_B", nvgpu.NV_GR_ALLOCATION_PARAMETERS{})
+				info.AllocationInfos[nvgpu.VOLTA_A] = ioctlInfo("VOLTA_A", nvgpu.NV_GR_ALLOCATION_PARAMETERS{})
+				return info
+			}
+			return abi
+		})
 
 		v590_44_01 := addUnsupportedDriverABI(590, 44, 01, func() *driverABI {
 			abi := v580_105_08()
