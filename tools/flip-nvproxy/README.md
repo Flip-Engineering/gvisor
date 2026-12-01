@@ -15,7 +15,11 @@ mkdir -p .baton-validation/release .baton-validation/scratch
 export TMPDIR="$PWD/.baton-validation/scratch"
 make build TARGETS=//:release
 make copy TARGETS=//:release DESTINATION="$PWD/.baton-validation/release"
-(cd .baton-validation/release && sha512sum runsc > ../runsc.sha512)
+(
+  cd .baton-validation/release
+  sha512sum runsc > ../runsc.sha512
+  find . -type f -print0 | sort -z | xargs -0 sha512sum > ../release.sha512
+)
 
 /usr/local/cuda-12.8/bin/nvcc -O2 \
   -gencode arch=compute_70,code=sm_70 \
@@ -40,9 +44,9 @@ After confirming those results, run the following in Bash. Docker applies the
 additional runtime on a configuration reload.
 
 ```bash
-set -e
+set -eo pipefail
 release=/usr/local/libexec/gvisor/flip-580.196.11
-(cd .baton-validation/release && sha512sum -c ../runsc.sha512)
+(cd .baton-validation/release && sha512sum -c ../release.sha512)
 sudo install -d -m 0755 "$release"
 sudo cp -a --no-preserve=ownership .baton-validation/release/. "$release/"
 sudo "$release/runsc" install --runtime=runsc-nvproxy --clobber=false \
@@ -51,8 +55,13 @@ sudo "$release/runsc" install --runtime=runsc-nvproxy --clobber=false \
   --nvproxy-allowed-driver-capabilities=compute,utility,graphics,video
 sudo dockerd --validate --config-file=/etc/docker/daemon.json
 sudo systemctl reload docker
-docker info --format '{{json (index .Runtimes "runsc-nvproxy")}}' \
-  | jq '{path,runtimeArgs}'
+docker --host unix:///var/run/docker.sock info \
+  --format '{{json (index .Runtimes "runsc-nvproxy")}}' \
+  | jq -e --arg path "$release/runsc" \
+    '.path == $path and .runtimeArgs == [
+      "--platform=systrap", "--overlay2=none", "--nvproxy",
+      "--nvproxy-allowed-driver-capabilities=compute,utility,graphics,video"
+    ]'
 ```
 
 The loaded Docker runtime should show this entry.
@@ -75,14 +84,26 @@ The loaded Docker runtime should show this entry.
 
 Use the host account authorized to use Docker, read this boot's kernel journal
 with `sudo -n journalctl`, and take the render farm's
-`/usr/local/bin/hc-gpu-lock` locks. Review the current WORKER-LANES.json and
-confirm that the cards are available for this maintenance job.
+`/usr/local/bin/hc-gpu-lock` locks. Review the current WORKER-LANES.json.
+Some render farm launchers use the farm's admission controls, so keep
+admission paused until qualification ends and let existing jobs drain before
+starting. Keep ad hoc render launches out of this maintenance window.
+
+```sh
+farm=/mnt/nvme4tb/automated-content-pipeline-homelab-20261002
+python3 "$farm/runtime_launch.py" -- farm.py admission status
+# If admission is active, pause it through the farm's existing control.
+python3 "$farm/runtime_launch.py" -- farm.py admission pause \
+  --reason "Qualify Flip nvproxy on driver 580.196.11"
+```
+
 `--include-off-lane` explicitly includes idle cards outside an Active render
 lane. This is needed to cover all four when the manifest omits or disables a
 card. The qualifier takes each card's nonblocking lock, checks for existing GPU
 processes, and keeps the lock through both runtimes. It begins with the PG199.
-Any detected GPU fault stops the run. If a GPU hangs, leave the lock and
-processes in place and report the card and last logged check.
+Any detected GPU fault stops the run. A stalled Docker command is reported in
+the card log while the qualifier holds the lock. Leave the lock and processes
+in place and report the card and last logged check.
 
 ```sh
 tools/flip-nvproxy/qualify.py \
@@ -92,10 +113,17 @@ tools/flip-nvproxy/qualify.py \
   --logs ".baton-validation/qualification-$(date -u +%Y%m%dT%H%M%SZ)"
 ```
 
-A passing run reports 4/4 cards and each card log lists exactly its GPU UUID
-inside the sandbox, the CUDA device and verified memory round trip, and the
-Cycles results under both runtimes. Full Flip workload parity also requires
+A passing run reports 4/4 cards and each card log lists its GPU UUID in NVML
+and CUDA, the verified memory round trip, and the Cycles mean-luminance smoke
+comparison under both runtimes. Full Flip workload parity also requires
 Riff audio, production rendering and model inference canaries. If a card
 fails, retain its log and the driver verification journal. For a proxy
 rejection, capture the matching runsc debug log so the denied command and
 parameter layout can be checked against NVIDIA's driver ABI.
+
+After a clean finish, restore admission if you paused it for this run.
+
+```sh
+python3 "$farm/runtime_launch.py" -- farm.py admission resume \
+  --reason "Finished Flip nvproxy qualification"
+```

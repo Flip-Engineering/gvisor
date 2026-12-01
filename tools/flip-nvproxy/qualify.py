@@ -25,10 +25,17 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 
 DRIVER = "580.196.11"
 RUNTIME = "runsc-nvproxy"
+RUNTIME_PATH = "/usr/local/libexec/gvisor/flip-580.196.11/runsc"
+RUNTIME_ARGS = [
+    "--platform=systrap", "--overlay2=none", "--nvproxy",
+    "--nvproxy-allowed-driver-capabilities=compute,utility,graphics,video",
+]
+DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 LOCK = "/usr/local/bin/hc-gpu-lock"
 DEFAULT_LANES = Path(
     "/mnt/nvme4tb/automated-content-pipeline-homelab-20261002/WORKER-LANES.json"
@@ -38,8 +45,25 @@ GPU_UUID = re.compile(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 GPU_FAULT = re.compile(r"NVRM: Xid|fallen off the bus|Surprise Down", re.I)
 
 
+class UnsafeGPUState(ValueError):
+    """Qualification must stop before starting another GPU job."""
+
+
 def query(*args):
-    return subprocess.check_output(args, text=True, timeout=60)
+    return subprocess.check_output(("timeout", "--foreground", "60s", *args), text=True)
+
+
+def gpu_query(*args):
+    with subprocess.Popen(("nvidia-smi", *args), stdout=subprocess.PIPE, text=True) as probe:
+        try:
+            output, _ = probe.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            print("STOP: Host nvidia-smi is still running after one minute.", flush=True)
+            probe.communicate()
+            raise UnsafeGPUState("Host nvidia-smi health check stalled")
+        if probe.returncode:
+            raise UnsafeGPUState(f"Host nvidia-smi failed with status {probe.returncode}")
+        return output
 
 
 def driver_check():
@@ -49,15 +73,19 @@ def driver_check():
         version,
         re.M,
     ):
-        raise ValueError(f"Expected loaded proprietary driver {DRIVER}")
-    faults = GPU_FAULT.search(query("sudo", "-n", "journalctl", "-k", "-b", "--no-pager"))
+        raise UnsafeGPUState(f"Expected loaded proprietary driver {DRIVER}")
+    try:
+        journal = query("sudo", "-n", "journalctl", "-k", "-b", "--no-pager")
+    except subprocess.CalledProcessError as error:
+        raise UnsafeGPUState("Could not read this boot's kernel journal") from error
+    faults = GPU_FAULT.search(journal)
     if faults:
-        raise ValueError(f"GPU fault in this boot's kernel log ({faults[0]}). Stop and report.")
+        raise UnsafeGPUState(f"GPU fault in this boot's kernel log ({faults[0]}). Stop and report.")
 
 
 def inventory():
-    rows = query(
-        "nvidia-smi", "--query-gpu=index,uuid,pci.device_id,driver_version",
+    rows = gpu_query(
+        "--query-gpu=index,uuid,pci.device_id,driver_version",
         "--format=csv,noheader,nounits",
     )
     devices = {}
@@ -72,21 +100,51 @@ def inventory():
     return devices
 
 
+def paused_lanes(path):
+    try:
+        manifest = json.loads(path.read_text())
+        admission_path = Path(manifest["source_root"]) / "maintenance/runtime-admission.json"
+        state = json.loads(admission_path.read_text())
+    except (KeyError, OSError, ValueError) as error:
+        raise UnsafeGPUState(f"Could not read the render farm admission state: {error}") from error
+    if (not isinstance(state, dict) or state.get("schema") != "acp.farm-admission-control/v1"
+            or state.get("state") != "paused"):
+        raise UnsafeGPUState("Render farm admission must be paused through qualification")
+    return manifest["lanes"]
+
+
 def run_case(args, uuid, runtime, *command):
-    return subprocess.check_output(
-        [
-            "docker", "run", "--rm", "--pull=never", "--runtime", runtime,
-            "--gpus", f"device={uuid}", "--network=none",
-            "--env", "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
-            "--mount", f"type=bind,src={SOURCE},dst=/qualification,readonly",
-            "--mount", f"type=bind,src={args.cuda_smoke},dst=/cuda-smoke,readonly",
-            "--mount", f"type=bind,src={args.blender},dst=/opt/blender,readonly",
-            "--tmpfs", "/scratch", "--env", "TMPDIR=/scratch",
-            "--entrypoint", command[0], args.image, *command[1:],
-        ],
-        text=True,
-        pass_fds=(200,),
-    )
+    paused_lanes(args.lanes)
+    docker_args = [
+        *DOCKER, "run", "--rm", "--pull=never", "--runtime", runtime,
+        "--gpus", f"device={uuid}", "--network=none",
+        "--env", "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
+        "--mount", f"type=bind,src={SOURCE},dst=/qualification,readonly",
+        "--mount", f"type=bind,src={args.cuda_smoke},dst=/cuda-smoke,readonly",
+        "--mount", f"type=bind,src={args.blender},dst=/opt/blender,readonly",
+        "--tmpfs", "/scratch", "--env", "TMPDIR=/scratch",
+        "--entrypoint", command[0], args.image, *command[1:],
+    ]
+    deadline = time.monotonic() + 300
+    with subprocess.Popen(docker_args, stdout=subprocess.PIPE, text=True, pass_fds=(200,)) as job:
+        while True:
+            try:
+                output, _ = job.communicate(timeout=30)
+                break
+            except subprocess.TimeoutExpired:
+                try:
+                    driver_check()
+                    paused_lanes(args.lanes)
+                    if time.monotonic() >= deadline:
+                        raise UnsafeGPUState(f"{command[0]} is still running after five minutes")
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    print(f"STOP: {error}. Retaining the GPU lock until Docker exits.", flush=True)
+                    output, _ = job.communicate()
+                    print(output, end="", flush=True)
+                    raise UnsafeGPUState("Qualification stopped during the Docker command") from error
+        if job.returncode:
+            raise subprocess.CalledProcessError(job.returncode, docker_args, output=output)
+        return output
 
 
 def qualify_card(args, index, uuid):
@@ -97,12 +155,17 @@ def qualify_card(args, index, uuid):
     driver_check()
     if inventory()[uuid][0] != index:
         raise ValueError("GPU index changed while taking the lock")
-    gpu = ET.fromstring(query("nvidia-smi", "-q", "-x", "-i", uuid)).find("./gpu")
+    try:
+        gpu = ET.fromstring(gpu_query("-q", "-x", "-i", uuid)).find("./gpu")
+    except ET.ParseError as error:
+        raise UnsafeGPUState("Could not read the selected card's process state") from error
     processes = gpu.find("processes") if gpu is not None else None
-    if processes is None or len(processes) or (processes.text or "").strip().lower() not in (
+    if processes is None or (processes.text or "").strip().lower() not in (
         "", "none",
     ):
-        raise ValueError("GPU has active graphics or compute processes, or process state is unavailable")
+        raise UnsafeGPUState("GPU process state is unavailable")
+    if len(processes):
+        raise ValueError("GPU has active graphics or compute processes")
 
     print(f"Checking NVML visibility under {RUNTIME}", flush=True)
     listing = run_case(args, uuid, RUNTIME, "nvidia-smi", "-L")
@@ -111,7 +174,7 @@ def qualify_card(args, index, uuid):
         raise ValueError("Sandbox NVML visibility differs from the selected GPU")
     driver_check()
     print(f"Checking CUDA device, compute and memory under {RUNTIME}", flush=True)
-    print(run_case(args, uuid, RUNTIME, "/cuda-smoke"), end="", flush=True)
+    print(run_case(args, uuid, RUNTIME, "/cuda-smoke", uuid), end="", flush=True)
     driver_check()
 
     means = []
@@ -151,10 +214,12 @@ def main():
         qualify_card(args, *args.under_lock)
         return
 
+    lanes = paused_lanes(args.lanes)
+    runtimes = json.loads(query(*DOCKER, "info", "--format", "{{json .Runtimes}}"))
+    runtime = runtimes.get(RUNTIME, {})
+    if runtime.get("path") != RUNTIME_PATH or runtime.get("runtimeArgs") != RUNTIME_ARGS:
+        raise ValueError(f"Docker runtime {RUNTIME} does not match the staged configuration")
     devices = inventory()
-    lanes = json.loads(args.lanes.read_text())["lanes"]
-    if RUNTIME not in json.loads(query("docker", "info", "--format", "{{json .Runtimes}}")):
-        raise ValueError(f"Docker runtime {RUNTIME} is unavailable")
     ordered_cards = sorted(
         devices.items(), key=lambda card: (card[1][1] != "0x20bb10de", int(card[1][0]))
     )
@@ -176,6 +241,8 @@ def main():
                 stdout=log, stderr=subprocess.STDOUT,
             )
             print(f"Card qualification exit status: {result.returncode}", file=log)
+        if result.returncode == 2:
+            raise UnsafeGPUState(f"Qualification stopped on GPU {index}. See {path}")
         driver_check()
         if result.returncode:
             inventory()
@@ -191,5 +258,8 @@ if __name__ == "__main__":
         if error.output:
             print(error.output, end="", file=sys.stderr, flush=True)
         sys.exit(f"Qualification stopped: {error}")
+    except UnsafeGPUState as error:
+        print(f"Qualification stopped: {error}", file=sys.stderr, flush=True)
+        sys.exit(2)
     except (KeyError, OSError, ValueError, subprocess.TimeoutExpired, ET.ParseError) as error:
         sys.exit(f"Qualification stopped: {error}")

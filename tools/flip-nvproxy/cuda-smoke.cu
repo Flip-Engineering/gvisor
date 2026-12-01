@@ -14,8 +14,10 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace {
 
@@ -33,7 +35,11 @@ __global__ void Square(int* data) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc != 2) {
+    std::fprintf(stderr, "Usage: %s GPU-UUID\n", argv[0]);
+    return EXIT_FAILURE;
+  }
   int count;
   Check(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
   if (count != 1) {
@@ -42,8 +48,23 @@ int main() {
   }
   cudaDeviceProp properties;
   Check(cudaGetDeviceProperties(&properties, 0), "cudaGetDeviceProperties");
-  std::printf("CUDA device %s, compute capability %d.%d, %zu bytes global memory\n",
-              properties.name, properties.major, properties.minor,
+  constexpr char kHex[] = "0123456789abcdef";
+  char uuid[sizeof("GPU-00000000-0000-0000-0000-000000000000")] = "GPU-";
+  std::size_t pos = 4;
+  for (std::size_t i = 0; i < sizeof(properties.uuid.bytes); ++i) {
+    if (i == 4 || i == 6 || i == 8 || i == 10) {
+      uuid[pos++] = '-';
+    }
+    const auto byte = static_cast<unsigned char>(properties.uuid.bytes[i]);
+    uuid[pos++] = kHex[byte >> 4];
+    uuid[pos++] = kHex[byte & 0xf];
+  }
+  if (std::strcmp(uuid, argv[1]) != 0) {
+    std::fprintf(stderr, "Expected CUDA device %s, found %s\n", argv[1], uuid);
+    return EXIT_FAILURE;
+  }
+  std::printf("CUDA device %s (%s), compute capability %d.%d, %zu bytes global memory\n",
+              properties.name, uuid, properties.major, properties.minor,
               properties.totalGlobalMem);
 
   constexpr int kBlocks = 16;
